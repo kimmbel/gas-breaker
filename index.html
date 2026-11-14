@@ -280,7 +280,7 @@
     .dept-badge { font-size: 11px; font-weight: 800; background: #f1ede8; color: #a39688; border-radius: 6px; padding: 2px 7px; margin-left: 6px; }
 
     /* ── Confirm dialog ── */
-    .confirm-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 100; display: flex; align-items: center; justify-content: center; padding: 20px; }
+    .confirm-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 2000; display: flex; align-items: center; justify-content: center; padding: 20px; }
     .confirm-box { background: #fff; border-radius: 16px; padding: 24px; max-width: 340px; width: 100%; box-shadow: 0 8px 32px rgba(0,0,0,0.15); }
     .confirm-title { font-family: 'Libre Baskerville', serif; font-weight: 700; font-size: 17px; color: #2d2420; margin-bottom: 8px; }
     .confirm-msg   { font-size: 13px; color: #7c6c62; margin-bottom: 20px; line-height: 1.5; }
@@ -742,14 +742,14 @@ function buildProviderFlag(name) {
 }
 
 // ─── Confirm ─────────────────────────────────────────────────────────────────
-function showConfirm(title, msg, onConfirm) {
+function showConfirm(title, msg, onConfirm, { confirmLabel = "Yes, delete", onCancel = null } = {}) {
   const overlay = el("div", { class: "confirm-overlay" },
     el("div", { class: "confirm-box" },
       el("div", { class: "confirm-title" }, title),
       el("div", { class: "confirm-msg" }, msg),
       el("div", { class: "btn-row" },
-        el("button", { class: "btn-danger", style: { flex:"1", padding:"10px" }, onClick: () => { overlay.remove(); onConfirm(); } }, "Yes, delete"),
-        el("button", { class: "btn-ghost",  style: { flex:"1" }, onClick: () => overlay.remove() }, "Cancel"),
+        el("button", { class: "btn-danger", style: { flex:"1", padding:"10px" }, onClick: () => { overlay.remove(); onConfirm(); } }, confirmLabel),
+        el("button", { class: "btn-ghost",  style: { flex:"1" }, onClick: () => { overlay.remove(); if (onCancel) onCancel(); } }, "Cancel"),
       ),
     )
   );
@@ -1614,6 +1614,44 @@ async function clearProvider(loc) {
   await writeRoom(id, () => ({ location: loc, provider: null, supervisor: null, breaks: {}, hold: false, holdAt: null, holdDuration: null, requesting: false }));
 }
 
+// Attending → number of OR rooms they're supervising on today's board
+function getBoardSupervisorCounts() {
+  const counts = {};
+  locations.forEach(l => {
+    if (isDivider(l)) return;
+    const s = (boardData[roomId(l)] || {}).supervisor;
+    if (s) counts[s] = (counts[s] || 0) + 1;
+  });
+  return counts;
+}
+
+// An attending can't run an OR room and supervise at the same time (core positions
+// can). Before putting a supervising attending into an OR room, confirm, then clear
+// them as attending everywhere. Resolves false if the user cancels.
+async function confirmReleaseSupervision(name, targetLoc) {
+  if (!name || targetLoc.startsWith("nb_")) return true;
+  const supLocs = locations.filter(l => !isDivider(l) && (boardData[roomId(l)] || {}).supervisor === name);
+  if (!supLocs.length) return true;
+  const ok = await new Promise(resolve => showConfirm(
+    "Remove as supervising attending?",
+    `${name} is supervising ${supLocs.join(", ")}. Putting them in ${targetLoc} will remove them as attending for ${supLocs.length === 1 ? "that room" : "those rooms"}.`,
+    () => resolve(true),
+    { confirmLabel: "Yes, move them", onCancel: () => resolve(false) }
+  ));
+  if (!ok) return false;
+  // Single atomic update — separate writes race the board listener (see writeRoom callers)
+  const upd = {};
+  supLocs.forEach(l => {
+    const rid = roomId(l);
+    upd[`${rid}/supervisor`] = null;
+    if (boardData[rid]) boardData[rid] = { ...boardData[rid], supervisor: null };
+  });
+  if (isDisplayMode && document.querySelector(".display-outer")) patchDisplay();
+  await update(ref(db, `boards/${session.deptCode}/${tsDay()}`), upd);
+  supLocs.forEach(l => logAssignmentEvent({ action: "remove", kind: "supervisor", room: l, provider: null, prevProvider: name }));
+  return true;
+}
+
 async function assignSupervisor(loc, supervisorName) {
   const id = roomId(loc);
   await writeRoom(id, r => ({ ...r, supervisor: supervisorName || null }));
@@ -1728,6 +1766,7 @@ function buildProviderInput(currentName, loc, card, onDone, onTab, isDisplay = f
       opt.addEventListener("mousedown", async e => {
         e.preventDefault();
         closeDropdown();
+        if (!(await confirmReleaseSupervision(name, loc))) { onDone(); return; }
         // Optimistic local update so coordinator display refreshes instantly
         const rid = roomId(loc);
         const restoredBreaks = getProviderHistory(name);
@@ -1823,8 +1862,9 @@ function buildProviderInput(currentName, loc, card, onDone, onTab, isDisplay = f
         const matches = roster.filter(e => rosterMatches(e, query));
         if (matches.length > 0) selected = matches[0].name;
       }
-      if (selected) await assignProvider(loc, selected);
       closeDropdown();
+      if (selected && !(await confirmReleaseSupervision(selected, loc))) selected = null;
+      if (selected) await assignProvider(loc, selected);
       if (isTab) tabHandled = true;
       onDone();
       // If tabbing/entering out with nothing assigned, immediately restore card empty state
@@ -1842,7 +1882,18 @@ function buildProviderInput(currentName, loc, card, onDone, onTab, isDisplay = f
 
 // ─── Supervisor picker ────────────────────────────────────────────────────────
 function buildSupervisorPicker(currentSupervisor, loc, card, onDone, isDisplay = false) {
-  const attendings = roster.filter(e => e.role === "attending");
+  // Attendings running an OR room can't also supervise (core positions can). Those
+  // already supervising go first, fewest rooms first, so new rooms stack onto existing
+  // supervisors; everyone else follows in roster order (sort is stable).
+  const inOrRoom  = new Set(locations.filter(l => !isDivider(l)).map(l => (boardData[roomId(l)] || {}).provider).filter(Boolean));
+  const supCounts = getBoardSupervisorCounts();
+  const attendings = roster
+    .filter(e => e.role === "attending" && !inOrRoom.has(e.name))
+    .sort((a, b) => {
+      const ca = supCounts[a.name] || 0, cb = supCounts[b.name] || 0;
+      if (!ca || !cb) return (cb ? 1 : 0) - (ca ? 1 : 0);   // supervisors before non-supervisors
+      return ca - cb;                                       // then fewest rooms first
+    });
   const wrap  = el("div", { class: "supervisor-input-wrap" });
   const input = el("input", { class: "provider-input", type: "text", value: "", placeholder: "Search attendings...", autocomplete: "off" });
   let dropdown = null;
@@ -1871,7 +1922,8 @@ function buildSupervisorPicker(currentSupervisor, loc, card, onDone, isDisplay =
 
     matches.slice(0, 12).forEach(entry => {
       const name = entry.name;
-      const opt = el("button", { class: "roster-option", type: "button" }, name);
+      const label = name + (supCounts[name] ? ` — supervising ${supCounts[name]}` : "");
+      const opt = el("button", { class: "roster-option", type: "button", "data-name": name }, label);
       opt.addEventListener("mousedown", async e => {
         e.preventDefault();
         closeDropdown();
@@ -1886,7 +1938,9 @@ function buildSupervisorPicker(currentSupervisor, loc, card, onDone, isDisplay =
 
     if (!matches.length) {
       const none = el("div", { style: { padding: "10px 12px", fontSize: "12px", color: "#a39688" } },
-        attendings.length ? "No matches." : "No attendings in roster. Set roles in Admin.");
+        attendings.length ? "No matches."
+          : roster.some(e => e.role === "attending") ? "All attendings are running rooms."
+          : "No attendings in roster. Set roles in Admin.");
       dropdown.appendChild(none);
     }
 
@@ -1945,7 +1999,7 @@ function buildSupervisorPicker(currentSupervisor, loc, card, onDone, isDisplay =
       const opts = getOptions();
       let selected = null;
       if (highlightedIdx >= 0 && opts[highlightedIdx]) {
-        selected = opts[highlightedIdx].textContent.trim();
+        selected = opts[highlightedIdx].dataset.name;
       } else if (query) {
         const matches = attendings.filter(e => rosterMatches(e, query));
         if (matches.length > 0) selected = matches[0].name;
@@ -2280,7 +2334,7 @@ function renderCard(loc, isDisplay = false, tabIdx = null) {
     if (existing) existing.remove();
 
     const currentNoteObj = getProviderNote(provider);
-    let selectedColor = currentNoteObj ? currentNoteObj.color : "amber";
+    let selectedColor = currentNoteObj ? currentNoteObj.color : "green";
 
     const noteInput = el("input", {
       class: "note-input",
@@ -2463,6 +2517,7 @@ function renderCard(loc, isDisplay = false, tabIdx = null) {
         // source (it filters nb_ keys), so it would silently drop them. Do an atomic
         // move/swap: dragged provider into this OR room, any displaced occupant back into
         // the vacated no-break slot.
+        if (!(await confirmReleaseSupervision(srcProvider, loc))) return;
         const tgtId     = roomId(loc);
         const displaced = (boardData[tgtId] || {}).provider || null;
         const newTgt = { ...(boardData[tgtId] || {}), location: loc, provider: srcProvider, supervisor: null, breaks: getProviderHistory(srcProvider), hold:false, holdAt:null, holdDuration:null, requesting:false };
@@ -5692,7 +5747,7 @@ function renderPlanPage(fromDisplay = false) {
           const currentNoteObj = planNotes[name] || null;
           const currentLate    = !!planLate[name];
           if (editingNote) {
-            let selectedColor = currentNoteObj ? currentNoteObj.color : "amber";
+            let selectedColor = currentNoteObj ? currentNoteObj.color : "green";
             const noteInput = el("input", { class: "plan-note-input", type:"text", placeholder:"Short note…", maxlength:"15" });
             noteInput.value = currentNoteObj ? currentNoteObj.text : "";
             const NOTE_COLORS = [
@@ -6130,7 +6185,7 @@ function renderPlanPage(fromDisplay = false) {
           { id:"rose",  cls:"dot-rose"  },
         ];
         const currentNote = planNotes[provider] || null;
-        let selectedColor = currentNote ? currentNote.color : "amber";
+        let selectedColor = currentNote ? currentNote.color : "green";
         const noteInput = el("input", { class: "plan-note-input", type:"text", placeholder:"Short note…", maxlength:"15" });
         noteInput.value = currentNote ? currentNote.text : "";
         const colorRow = el("div", { class: "plan-note-color-row" });
