@@ -6374,9 +6374,17 @@ function renderPlanPage(fromDisplay = false) {
       const attendings = roster.filter(e => e.role === "attending");
       const supCounts  = getSupervisorCounts();
       const coreNames  = new Set(noBreakSlots.map(s => (planData[roomId("nb_" + s)] || {}).provider).filter(Boolean));
-      const planAttendingPool = availableList.length > 0
+      // Attendings already supervising go first, fewest rooms first, so new rooms get
+      // stacked onto existing supervisors before pulling in another attending.
+      // Everyone else keeps roster order after them (sort is stable).
+      const planAttendingPool = (availableList.length > 0
         ? attendings.filter(e => availableList.includes(e.name) || coreNames.has(e.name) || supCounts[e.name])
-        : attendings;
+        : attendings.slice()
+      ).sort((a, b) => {
+        const ca = supCounts[a.name] || 0, cb = supCounts[b.name] || 0;
+        if (!ca || !cb) return (cb ? 1 : 0) - (ca ? 1 : 0);   // supervisors before non-supervisors
+        return ca - cb;                                       // then fewest rooms first
+      });
 
       function closeDropdown() { if (dropdown) { dropdown.remove(); dropdown = null; } }
       function showDropdown(query) {
