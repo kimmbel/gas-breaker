@@ -38,7 +38,7 @@
     .logo-sub  { font-size: 11px; color: #a39688; margin-top: 2px; }
     .header-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
     .sync-pip { width: 8px; height: 8px; border-radius: 50%; background: #4ade80; box-shadow: 0 0 6px #4ade8099; flex-shrink: 0; }
-    .sync-pip.offline { background: #f87171; box-shadow: 0 0 6px #f8717199; }
+    .sync-pip.offline, body.fb-offline .sync-pip { background: #f87171; box-shadow: 0 0 6px #f8717199; }
     .dept-name { font-size: 13px; color: #7c6c62; font-weight: 700; }
     .display-link { font-size: 12px; color: #a39688; font-weight: 700; text-decoration: none; border: 1.5px solid #e8e0d6; border-radius: 8px; padding: 4px 10px; white-space: nowrap; }
     .display-link:hover { background: #f1ede8; }
@@ -439,7 +439,7 @@
     .plan-note-badge.note-rose  { background: #fce7f3; color: #9d174d; border-color: #f9a8d4; }
     .plan-note-add { font-size: 11px; color: #c4b8ad; cursor: pointer; flex-shrink: 0; padding: 2px 6px; border: 1px dashed #d4ccc6; border-radius: 5px; }
     .plan-note-add:hover { color: #7c6c62; border-color: #a39688; }
-    .provider-flag { font-size: 13px; line-height: 1; cursor: pointer; flex-shrink: 0; padding: 0 2px; user-select: none; filter: saturate(1.4); }
+    .provider-flag { font-size: 10px; line-height: 1; cursor: pointer; flex-shrink: 0; padding: 0 2px; user-select: none; filter: saturate(1.4); }
     .provider-flag:hover { transform: scale(1.15); }
     .flag-popover { position: fixed; z-index: 9999; max-width: 260px; background: #7f1d1d; color: #fff; font-size: 13px; font-weight: 600; line-height: 1.4; padding: 9px 12px; border-radius: 9px; box-shadow: 0 6px 22px rgba(0,0,0,0.28); }
     .flag-popover::before { content: ""; position: absolute; width: 10px; height: 10px; background: #7f1d1d; transform: rotate(45deg); }
@@ -524,7 +524,7 @@
 
 <script type="module">
 import { initializeApp }                                           from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-import { getDatabase, ref, onValue, set, get, remove, push, off, update } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
+import { getDatabase, ref, onValue, set as fbSet, get as fbGet, remove as fbRemove, push, off, update as fbUpdate, goOnline, goOffline } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-database.js";
 import { getAuth, signInWithEmailAndPassword, signOut, updatePassword, createUserWithEmailAndPassword, deleteUser, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
 
 // ─── Firebase ────────────────────────────────────────────────────────────────
@@ -549,6 +549,57 @@ const firebaseConfig = isProd ? {
 const firebaseApp = initializeApp(firebaseConfig);
 const db          = getDatabase(firebaseApp);
 const auth        = getAuth(firebaseApp);
+
+// ─── Connection watchdog ─────────────────────────────────────────────────────
+// After a window sits open a while (laptop sleep, Wi-Fi/VPN change, a hospital proxy
+// dropping idle connections) the Firebase socket can go stale without closing. Live
+// updates stop, and every write/read the UI awaits (drag-to-assign, Plan Tomorrow
+// edits) hangs, so the page looks frozen until a reload. Fixes:
+//   1. Track .info/connected; body.fb-offline turns the sync pip red.
+//   2. Any set/get/update/remove still pending after STALL_MS forces a fresh
+//      connection (goOffline → goOnline). Pending writes are queued by the SDK and
+//      resent on reconnect, so the awaiting code then finishes normally.
+//   3. Coming back to the tab after a while also forces a fresh connection.
+const STALL_MS = 6000;
+const AWAY_RECONNECT_MS = 2 * 60 * 1000;
+let fbConnected = false, fbEverConnected = false, lastKickAt = 0, awaySince = null;
+onValue(ref(db, ".info/connected"), snap => {
+  fbConnected = !!snap.val();
+  if (fbConnected) fbEverConnected = true;
+  document.body.classList.toggle("fb-offline", fbEverConnected && !fbConnected);
+});
+function kickConnection(reason) {
+  const now = Date.now();
+  if (now - lastKickAt < 10000) return; // don't thrash
+  lastKickAt = now;
+  console.warn("[Gas Breaker] Reconnecting to Firebase:", reason);
+  goOffline(db);
+  setTimeout(() => goOnline(db), 300);
+}
+function watchStall(promise, what) {
+  let done = false;
+  const t = setTimeout(() => {
+    if (done) return;
+    showToast("Connection stalled — reconnecting…");
+    kickConnection("stalled " + what);
+  }, STALL_MS);
+  promise.then(() => { done = true; clearTimeout(t); }, () => { done = true; clearTimeout(t); });
+  return promise;
+}
+const set    = (...a) => watchStall(fbSet(...a), "set");
+const get    = (...a) => watchStall(fbGet(...a), "get");
+const update = (...a) => watchStall(fbUpdate(...a), "update");
+const remove = (...a) => watchStall(fbRemove(...a), "remove");
+function markAway() { if (awaySince === null) awaySince = Date.now(); }
+function markBack() {
+  const away = awaySince === null ? 0 : Date.now() - awaySince;
+  awaySince = null;
+  if (away > AWAY_RECONNECT_MS || (fbEverConnected && !fbConnected)) kickConnection("returned after " + Math.round(away / 1000) + "s");
+}
+document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" ? markAway() : markBack());
+window.addEventListener("blur",  markAway);
+window.addEventListener("focus", markBack);
+window.addEventListener("online", () => kickConnection("network back online"));
 
 // ─── Constants ───────────────────────────────────────────────────────────────
 // Admin code is now a Firebase Auth account — no hardcoded secret
@@ -650,7 +701,7 @@ function schedList(v) {
 }
 
 // Persistent per-provider note (surgeon/case-type incompatibility, etc.). Shown
-// only on the Plan Tomorrow screen as a 🚩 flag; NOT on the board, display,
+// only on the Plan Tomorrow screen as a 🔴 dot; NOT on the board, display,
 // print, or email. Stored on the roster entry in config. (Distinct from
 // getProviderNote(), which returns the per-day operational board note.)
 function getProviderRosterNote(name) {
@@ -676,7 +727,7 @@ function showToast(msg) {
 }
 
 // ─── Provider flag popover (Plan Tomorrow only) ──────────────────────────────
-// Shows a provider's persistent note on explicit click of the 🚩 flag. Anchored
+// Shows a provider's persistent note on explicit click of the 🔴 dot. Anchored
 // to the flag element; dismisses on any outside click, scroll, or Escape.
 let _flagPopoverEl = null;
 let _flagAnchor    = null;
@@ -727,11 +778,11 @@ function showFlagPopover(anchorEl, name, text) {
     window.addEventListener("scroll", closeFlagPopover, true);
   }, 0);
 }
-// Build a clickable 🚩 flag for a provider, or null if they have no note.
+// Build a clickable 🔴 dot for a provider, or null if they have no note.
 function buildProviderFlag(name) {
   const note = getProviderRosterNote(name);
   if (!note) return null;
-  const flag = el("span", { class: "provider-flag", title: "Provider note — click to view" }, "🚩");
+  const flag = el("span", { class: "provider-flag", title: "Provider note — click to view" }, "🔴");
   flag.addEventListener("click", e => {
     e.stopPropagation();
     e.preventDefault();
@@ -2061,6 +2112,7 @@ function renderNoBreakCard(slot, isDisplay = false, tabIdx = null) {
     } else {
       const nameBtn = el("button", {
         class: "provider-name-btn" + (!currentProvider ? " empty" : ""),
+        "data-provider": currentProvider || "",
         onClick: openEdit
       }, currentProvider ? callStatusPrefix(currentProvider) + currentProvider : "Tap to assign");
       if (isDisplay && currentProvider) {
@@ -2181,7 +2233,7 @@ function renderCard(loc, isDisplay = false, tabIdx = null) {
   if (effectiveHold && holdAt) {
     const remaining = Math.max(0, holdDuration - holdAge);
     const mins = Math.ceil(remaining / 60000);
-    holdBtnLabel = (effectiveWarn ? "⚠️ " : "✋ ") + mins + "m";
+    holdBtnLabel = (effectiveWarn ? "⚠️ " : "🛑 ") + mins + "m";
   }
 
   let cardClass = "or-card" + (isDisplay ? " display-card" : "");
@@ -2456,7 +2508,7 @@ function renderCard(loc, isDisplay = false, tabIdx = null) {
             "data-supervisor": supervisor || "",
             "data-role": "supervisor",
             onClick: () => { editingSupervisor = true; renderProviderArea(); }
-          }, supervisor || "Tap to assign")
+          }, supervisor ? callStatusPrefix(supervisor) + supervisor : "Tap to assign")
         );
         body.appendChild(supRow);
       }
@@ -2590,9 +2642,12 @@ function checkRequestNotifications() {
   });
 }
 
+let _chimeCtx = null; // one shared AudioContext — a new one per chime leaked over a long-open display
 function playChime() {
   try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (!_chimeCtx) _chimeCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const ctx = _chimeCtx;
+    if (ctx.state === "suspended") ctx.resume();
     // Three gentle rising tones
     [[523.25, 0], [659.25, 0.18], [783.99, 0.36]].forEach(([freq, startTime]) => {
       const osc  = ctx.createOscillator();
@@ -3536,7 +3591,7 @@ function patchDisplay() {
     if (holdBtn && provider && effectiveHold) {
       const remaining = Math.max(0, holdDuration - holdAge);
       const mins = Math.ceil(remaining / 60000);
-      holdBtn.textContent = (effectiveWarn ? "⚠️ " : "✋ ") + mins + "m";
+      holdBtn.textContent = (effectiveWarn ? "⚠️ " : "🛑 ") + mins + "m";
       holdBtn.className   = "side-btn " + (effectiveWarn ? "hold-warn" : "hold-on");
     } else if (holdBtn && provider && !effectiveHold) {
       // Only reset to "Wait" if it's not currently showing the duration picker
@@ -3561,6 +3616,11 @@ function patchDisplay() {
       // Sync text — prefix may have changed if call assignments updated
       const expectedText = callStatusPrefix(provider) + provider;
       if (nameBtn.textContent !== expectedText) nameBtn.textContent = expectedText;
+    }
+    // Same for the supervising attending's call/post-call icon
+    if (domSupBtn && supervisor) {
+      const expectedSup = callStatusPrefix(supervisor) + supervisor;
+      if (domSupBtn.textContent !== expectedSup) domSupBtn.textContent = expectedSup;
     }
 
     // ── Update badges (note + late + requesting + eod status) in room label row ──
@@ -3659,10 +3719,13 @@ function patchDisplay() {
       const nameBtn = existing.querySelector(".provider-name-btn");
       if (!nameBtn) return;
 
-      // Provider currently shown in the DOM (strip call/postcall emoji prefix)
+      // Provider currently shown in the DOM. Read data-provider rather than stripping the
+      // call icon from the text: icons are configurable, and /^[📞🌙]/ without the u flag
+      // only matched half an emoji — so on-call no-break cards were rebuilt on every
+      // patch (every 30s and every board change), which could yank a card mid-drag.
       const domProvider = nameBtn.classList.contains("empty")
         ? null
-        : nameBtn.textContent.replace(/^[📞🌙] ?/, "");
+        : (nameBtn.getAttribute("data-provider") || null);
       if (domProvider !== provider) {
         const tabIdx = existing.getAttribute("data-tab-idx");
         const newCard = renderNoBreakCard(slot, true, tabIdx !== null ? parseInt(tabIdx) : null);
@@ -4823,7 +4886,7 @@ function renderAdminPage(deptCode, fromDisplay = false) {
         let editing = false;
 
         // ── Provider note (surgeon/case-type incompatibility) ──
-        // Shown on Plan Tomorrow as a 🚩 flag. Editable inline here.
+        // Shown on Plan Tomorrow as a 🔴 dot. Editable inline here.
         const noteArea = el("div", {});
         let editingNote = false;
         function renderNoteArea() {
@@ -4863,7 +4926,7 @@ function renderAdminPage(deptCode, fromDisplay = false) {
           title: "Provider note (shown as a flag on Plan Tomorrow)",
           onClick: () => { editingNote = !editingNote; renderNoteArea(); } });
         function updateFlagBtn() {
-          flagBtn.textContent = entry.note ? "🚩 Note" : "＋ Note";
+          flagBtn.textContent = entry.note ? "🔴 Note" : "＋ Note";
           flagBtn.style.color = entry.note ? "#dc2626" : "";
         }
         updateFlagBtn();
@@ -4947,7 +5010,7 @@ function renderAdminPage(deptCode, fromDisplay = false) {
     nameIn.addEventListener("keydown", e => { if (e.key === "Enter") addName(); });
 
     return adminSection("roster", "Provider Roster",
-      "Names appear as suggestions when assigning a provider. Set role so supervisors can be tracked. Format: Last, First. Add a 🚩 Note (e.g. surgeon/case incompatibility) — it shows as a red flag on the Plan Tomorrow screen only.",
+      "Names appear as suggestions when assigning a provider. Set role so supervisors can be tracked. Format: Last, First. Add a 🔴 Note (e.g. surgeon/case incompatibility) — it shows as a red dot on the Plan Tomorrow screen only.",
       list,
       el("div", { class: "admin-add-row" }, nameIn, el("button", { class: "btn-primary", onClick: addName }, "Add")),
     );
@@ -6254,7 +6317,7 @@ function renderPlanPage(fromDisplay = false) {
               el("button", {
                 class: "plan-attending-btn" + (!supervisor ? " empty" : ""),
                 onClick: () => { editingSupervisor = true; renderProviderArea(); }
-              }, supervisor || "assign attending…")
+              }, supervisor ? planCallPrefix(supervisor) + supervisor : "assign attending…")
             );
             providerArea.appendChild(supRow);
           }

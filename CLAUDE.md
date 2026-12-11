@@ -40,7 +40,7 @@ config/{code}/
   callPositions/{idx}— On-call position names
   roster/{pushKey}   — Provider roster entry: { name, role, note? }
                        note = persistent provider flag (surgeon/case incompatibility),
-                       shown ONLY on Plan Tomorrow as 🚩 (not board/display/print/email)
+                       shown ONLY on Plan Tomorrow as 🔴 (not board/display/print/email)
   passcode           — Dept login passcode
   eodConcernTime     — DEPRECATED: moved to boards/_eodconcern_
 
@@ -128,7 +128,7 @@ departments/{code}   — Dept display name
 - Click badge to edit; blur saves (not just Enter)
 
 ## patchDisplay DOM Detection
-- Uses `domNameBtn.textContent.replace(/^[📞🌙] ?/, "")` to strip call emoji before comparing provider names
+- Compares providers via the `data-provider` attribute on `.provider-name-btn`, never by stripping call icons from the text (icons are configurable)
 - When card is being edited (input open): `domIsEditing = true`, uses sentinel `"__editing__"` to force rebuild
 - No-break cards: always rebuild if provider changed (cheap, no break state)
 
